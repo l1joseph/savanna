@@ -38,6 +38,7 @@ from .global_config import (
     operator_type_CHOICES,
 )
 from .lora_config import GlobalConfigLoRA
+from .cms_config import GlobalConfigCMS
 
 ZERO_DEFAULTS = {
     "stage": 0,
@@ -84,6 +85,7 @@ BASE_CLASSES = [
     GlobalConfigOther,
     GlobalConfigProfiler,
     GlobalConfigLoRA,
+    GlobalConfigCMS,
 ]
 
 DEEPSPEED_ARG_CLASSES = [GlobalConfigDeepspeedRunner, GlobalConfigDeepspeedConfig]
