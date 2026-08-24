@@ -126,6 +126,18 @@ def get_params_for_weight_decay_optimization(module, global_config):
             if lora_params["params"]:
                 param_groups.append(lora_params)
 
+    # CMS-owned parameters (mlp_base_frozen.* and levels.*.mlp.* of a
+    # ContinuumMemorySystem retrofit -- savanna/model/operators/local/cms.py)
+    # are NEVER added to DeepSpeed's optimizer param groups. Unlike LoRA
+    # params (which get their OWN group with a custom LR but are still
+    # stepped by DeepSpeed), CMS levels are driven entirely by their own
+    # external, chunked SGD update (ContinuumMemorySystem.step(), called from
+    # savanna/training.py's cms_step_all) and must never also be updated by
+    # DeepSpeed's optimizer -- doing so would double-update them with two
+    # different, uncoordinated optimizers.
+    for group in param_groups:
+        group["params"] = [p for p in group["params"] if not getattr(p, "_is_cms_param", False)]
+
     return param_groups
 
 

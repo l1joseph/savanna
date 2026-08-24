@@ -257,3 +257,41 @@ def test_cms_forward_returns_tuple_matching_parallel_glu_interface():
     out, bias = result
     assert isinstance(out, torch.Tensor)
     assert bias is None
+
+
+def test_get_params_for_weight_decay_optimization_excludes_cms_params():
+    """Task 2's contract: get_params_for_weight_decay_optimization must
+    exclude every CMS-owned parameter from every returned param group, so
+    DeepSpeed's own optimizer never touches them."""
+    from types import SimpleNamespace
+
+    from savanna.model.utils import get_params_for_weight_decay_optimization
+
+    class TinyModelWithCMS(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.plain_linear = nn.Linear(8, 8)
+            self.cms_mlp = _make_cms([CMSLevelConfig(chunk_size=1, lr=0.01)], 8, 16)
+
+    model = TinyModelWithCMS()
+    global_config = SimpleNamespace(
+        wd_free_lr=None,
+        optimizer={"params": {"lr": 1e-4}},
+        weight_decay=0.1,
+        hyena_filter_wd=0.0,
+        lr_medium_hyena=None,
+        lora=None,
+    )
+
+    param_groups = get_params_for_weight_decay_optimization(model, global_config)
+    all_returned_params = {id(p) for group in param_groups for p in group["params"]}
+
+    cms_param_ids = {id(p) for p in model.cms_mlp.parameters()}
+    assert not (all_returned_params & cms_param_ids), (
+        "no CMS-owned parameter may appear in any DeepSpeed optimizer param group"
+    )
+
+    plain_param_ids = {id(p) for p in model.plain_linear.parameters()}
+    assert plain_param_ids <= all_returned_params, (
+        "non-CMS parameters must be unaffected by the exclusion filter"
+    )
