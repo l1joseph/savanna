@@ -295,3 +295,32 @@ def test_get_params_for_weight_decay_optimization_excludes_cms_params():
     assert plain_param_ids <= all_returned_params, (
         "non-CMS parameters must be unaffected by the exclusion filter"
     )
+
+
+def test_cms_step_all_calls_step_only_on_cms_modules():
+    """Task 3's training-loop hook contract: cms_step_all must call .step()
+    on every ContinuumMemorySystem in the model and touch nothing else."""
+    from unittest.mock import MagicMock
+
+    from savanna.training import cms_step_all
+
+    cms_a = _make_cms([CMSLevelConfig(chunk_size=1, lr=0.01)], 8, 16)
+    cms_b = _make_cms([CMSLevelConfig(chunk_size=5, lr=0.02)], 8, 16)
+    cms_a.step = MagicMock(wraps=cms_a.step)
+    cms_b.step = MagicMock(wraps=cms_b.step)
+
+    outer = nn.Module()
+    outer.block0 = nn.Module()
+    outer.block0.mlp = cms_a
+    outer.block1 = nn.Module()
+    outer.block1.mlp = nn.Linear(8, 8)  # plain, non-CMS -- must be left alone
+    outer.block2 = nn.Module()
+    outer.block2.mlp = cms_b
+
+    fake_engine = MagicMock()
+    fake_engine.module = outer
+
+    cms_step_all(fake_engine)
+
+    cms_a.step.assert_called_once()
+    cms_b.step.assert_called_once()

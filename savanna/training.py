@@ -1424,6 +1424,27 @@ def backward_step(global_config, timers, optimizer, model, loss):
         raise ValueError("Must be using deepspeed to run neox")
 
 
+def cms_step_all(model) -> None:
+    """Call .step() on every ContinuumMemorySystem-wrapped MLP sublayer in
+    the model, once per TRUE optimizer step. No-op (fast, one isinstance
+    check per module) if no block is CMS-wrapped -- safe to call
+    unconditionally from train_step.
+
+    MUST be called only when model.is_gradient_accumulation_boundary() is
+    True (see call site in train_step) -- DeepSpeed calls model.step() once
+    per micro-batch, but only performs a true optimizer step at accumulation
+    boundaries (gradient_accumulation_steps=16 for the WoL3 ctx32k configs,
+    =4 for the ctx8k-wol3-smoke / cms-pilot configs). Calling this on every
+    micro-batch instead would silently make chunk_size=1 behave like "every
+    1/Nth of a true step" -- a scale bug, not a crash.
+    """
+    from savanna.model.operators.local.cms import ContinuumMemorySystem
+
+    for module in model.module.modules():
+        if isinstance(module, ContinuumMemorySystem):
+            module.step()
+
+
 def train_step(
     global_config,
     timers,
@@ -1512,6 +1533,8 @@ def train_step(
             with profiler.mark("TRAIN_STEP_OPTIMIZER_STEP"):
                 if global_config.deepspeed:
                     model.step()
+                    if model.is_gradient_accumulation_boundary():
+                        cms_step_all(model)
                 else:
                     raise ValueError("Must be using deepspeed to run savanna")
             timers("optimizer").stop()

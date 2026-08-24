@@ -1093,13 +1093,56 @@ class ParallelBlock(nn.Module):
                     is_mlp=True,  # needs to know if it's an mlp in order to check for diff filter len
                 )
             else:
-                self.mlp = ParallelGLU(
-                    global_config=global_config,
-                    init_method=init_method,
-                    output_layer_init_method=output_layer_init_method,
-                    parallel_output=self.gpt_j_residual,
-                    multiple_of=global_config.make_gated_mlp_multiple_of,
+                cms_cfg = getattr(global_config, "cms_retrofit", None)
+                cms_enabled = cms_cfg is not None and cms_cfg.get("enabled", False)
+                target_layers = cms_cfg.get("target_layers", "all") if cms_enabled else None
+                layer_in_scope = cms_enabled and (
+                    target_layers == "all" or layer_number in target_layers
                 )
+
+                def _parallel_glu_factory():
+                    return ParallelGLU(
+                        global_config=global_config,
+                        init_method=init_method,
+                        output_layer_init_method=output_layer_init_method,
+                        parallel_output=self.gpt_j_residual,
+                        multiple_of=global_config.make_gated_mlp_multiple_of,
+                    )
+
+                if layer_in_scope:
+                    # Continuum Memory System (CMS) retrofit -- Nested Learning
+                    # arXiv:2512.24695 Section 7. See
+                    # savanna/model/operators/local/cms.py for the retrofit
+                    # itself and docs/superpowers/specs/
+                    # 2026-08-24-cms-wol3-retrofit-pilot-design.md (outer evo2
+                    # repo) for the full rationale.
+                    from savanna.model.operators.local.cms import (
+                        CMSLevelConfig,
+                        ContinuumMemorySystem,
+                    )
+
+                    level_configs = [
+                        CMSLevelConfig(
+                            chunk_size=lvl["chunk_size"],
+                            lr=lvl.get("lr", 0.0),
+                            name=lvl.get("name"),
+                        )
+                        for lvl in cms_cfg["levels"]
+                    ]
+                    # Seeded here from a freshly-initialized ParallelGLU, NOT
+                    # yet pretrained -- pretrained weights are installed
+                    # later, at checkpoint-load time, via
+                    # ContinuumMemorySystem.load_pretrained() (see
+                    # savanna/checkpointing.py's _make_cms_custom_load_fn).
+                    # This is correct, not wasted work: load_checkpoint()
+                    # always runs after model construction, and no pretrained
+                    # state dict object exists at this point in __init__.
+                    self.mlp = ContinuumMemorySystem(
+                        mlp_factory=_parallel_glu_factory,
+                        level_configs=level_configs,
+                    )
+                else:
+                    self.mlp = _parallel_glu_factory()
 
         self.layer_past = None  # used to cache k/v pairs in inference
 
