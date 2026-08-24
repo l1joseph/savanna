@@ -487,6 +487,79 @@ def _make_lora_custom_load_fn(dst_module, strict):
     return custom_load_fn
 
 
+def _make_cms_custom_load_fn(dst_module, strict):
+    """Create a custom load function that duplicates a base-model
+    checkpoint's flat MLP weights (mlp.w1/w2/w3) into every level of a
+    CMS-retrofitted ParallelBlock (mlp.mlp_base_frozen.* and
+    mlp.levels.{i}.mlp.*).
+
+    A base-model checkpoint has ONE set of MLP weights per block
+    (``blocks.N.mlp.w1.weight`` etc.). When ``ParallelBlock.mlp`` is a
+    ``ContinuumMemorySystem`` (savanna/model/operators/local/cms.py), those
+    weights need to be duplicated into k+1 copies -- the permanently-frozen
+    base plus each of the k levels (Section 7.3 "ad-hoc level stacking":
+    every level starts as an exact copy of the single pretrained MLP). A
+    naive ``load_state_dict(strict=False)`` would leave every CMS-owned
+    parameter randomly initialized, silently defeating the retrofit.
+
+    Mirrors ``_make_lora_custom_load_fn`` immediately above, which solves the
+    analogous problem for LoRA-wrapped modules.
+    """
+    from savanna.model.operators.local.cms import ContinuumMemorySystem
+
+    cms_prefixes = set()
+    for name, mod in dst_module.named_modules():
+        if isinstance(mod, ContinuumMemorySystem):
+            cms_prefixes.add(name + ".")
+
+    def custom_load_fn(src, dst):
+        if not cms_prefixes:
+            dst.load_state_dict(src, strict=strict)
+            return
+
+        remapped = {}
+        cms_source_keys = {}  # prefix -> {suffix: tensor}
+        remap_count = 0
+        for key, value in src.items():
+            matched_prefix = None
+            for prefix in cms_prefixes:
+                if key.startswith(prefix):
+                    matched_prefix = prefix
+                    break
+            if matched_prefix is None:
+                remapped[key] = value
+                continue
+            suffix = key[len(matched_prefix):]  # e.g. "w1.weight"
+            cms_source_keys.setdefault(matched_prefix, {})[suffix] = value
+            remap_count += 1
+
+        if remap_count > 0:
+            print_rank_0(
+                f"CMS checkpoint load: duplicating {remap_count} flat MLP keys "
+                f"across CMS levels for {len(cms_source_keys)} block(s)"
+            )
+
+        missing, unexpected = dst.load_state_dict(remapped, strict=False)
+        non_cms_missing = [k for k in missing if not any(k.startswith(p) for p in cms_prefixes)]
+        if non_cms_missing:
+            print_rank_0(
+                f"WARNING: {len(non_cms_missing)} non-CMS keys missing after remapped load: "
+                f"{non_cms_missing[:10]}"
+            )
+        if unexpected:
+            print_rank_0(f"WARNING: {len(unexpected)} unexpected keys in checkpoint: {unexpected[:10]}")
+
+        # Duplicate each CMS block's flat pretrained weights into its
+        # mlp_base_frozen + every level.
+        for prefix, suffix_dict in cms_source_keys.items():
+            module_path = prefix.rstrip(".")
+            cms_module = dst.get_submodule(module_path)
+            assert isinstance(cms_module, ContinuumMemorySystem)
+            cms_module.load_pretrained(suffix_dict)
+
+    return custom_load_fn
+
+
 def load_checkpoint(global_config, model, optimizer, lr_scheduler, inference=False, iteration=None):
     """Load a model checkpoint and return the iteration."""
     iteration = global_config.iteration if iteration is None else iteration
@@ -521,6 +594,24 @@ def load_checkpoint(global_config, model, optimizer, lr_scheduler, inference=Fal
         custom_load_fn = None
         if lora_enabled and global_config.finetune:
             custom_load_fn = _make_lora_custom_load_fn(
+                model.module, strict=global_config.checkpoint_strict_load
+            )
+
+        # CMS retrofit (savanna/model/operators/local/cms.py): a base-model
+        # checkpoint's flat mlp.w1/w2/w3 keys need to be duplicated across
+        # every CMS level's own copy -- see _make_cms_custom_load_fn's
+        # docstring, and docs/superpowers/specs/
+        # 2026-08-24-cms-wol3-retrofit-pilot-design.md (outer evo2 repo) for
+        # the full rationale.
+        cms_cfg = getattr(global_config, "cms_retrofit", None)
+        cms_enabled = cms_cfg is not None and cms_cfg.get("enabled", False)
+        if cms_enabled and global_config.finetune:
+            if custom_load_fn is not None:
+                raise NotImplementedError(
+                    "CMS retrofit + LoRA loaded simultaneously in the same checkpoint-load "
+                    "call is not supported -- combine them in a follow-up if ever needed."
+                )
+            custom_load_fn = _make_cms_custom_load_fn(
                 model.module, strict=global_config.checkpoint_strict_load
             )
 

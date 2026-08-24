@@ -324,3 +324,57 @@ def test_cms_step_all_calls_step_only_on_cms_modules():
 
     cms_a.step.assert_called_once()
     cms_b.step.assert_called_once()
+
+
+def test_make_cms_custom_load_fn_duplicates_flat_weights_into_all_levels():
+    """Task 4's contract: a flat (non-CMS) source state dict -- exactly what
+    a real base-model checkpoint looks like -- must land IDENTICALLY in
+    mlp_base_frozen and every level after going through
+    _make_cms_custom_load_fn's custom_load_fn."""
+    from savanna.checkpointing import _make_cms_custom_load_fn
+
+    hidden_size, ff_dim = 16, 32
+
+    class TinyModelWithCMS(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = _make_cms(
+                [CMSLevelConfig(chunk_size=1, lr=0.0), CMSLevelConfig(chunk_size=5, lr=0.01)],
+                hidden_size,
+                ff_dim,
+            )
+
+    dst = TinyModelWithCMS()
+
+    pretrained = _pretrained_mlp(hidden_size, ff_dim, seed=42)
+    src = {f"mlp.{k}": v for k, v in pretrained.state_dict().items()}  # flat, non-CMS checkpoint shape
+
+    custom_load_fn = _make_cms_custom_load_fn(dst, strict=True)
+    custom_load_fn(src, dst)
+
+    for name, expected in pretrained.state_dict().items():
+        assert torch.equal(dst.mlp.mlp_base_frozen.state_dict()[name], expected)
+        for level in dst.mlp.levels:
+            assert torch.equal(level.mlp.state_dict()[name], expected)
+
+
+def test_make_cms_custom_load_fn_falls_back_to_plain_load_without_cms_modules():
+    """When the destination model has no CMS-wrapped modules at all (plain
+    FT), custom_load_fn must behave exactly like a normal load_state_dict --
+    Task 4 must not change behavior for non-CMS models."""
+    from savanna.checkpointing import _make_cms_custom_load_fn
+
+    class PlainModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = MockParallelGLU(8, 16)
+
+    dst = PlainModel()
+    pretrained = _pretrained_mlp(8, 16, seed=1)
+    src = {f"mlp.{k}": v for k, v in pretrained.state_dict().items()}
+
+    custom_load_fn = _make_cms_custom_load_fn(dst, strict=True)
+    custom_load_fn(src, dst)
+
+    for name, expected in pretrained.state_dict().items():
+        assert torch.equal(dst.mlp.state_dict()[name], expected)
