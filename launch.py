@@ -2,11 +2,8 @@
 import logging
 import os
 
-import lazy_import_plus as lazy_import
-
-lazy_import.lazy_module("deepspeed.launcher.runner")
-
-import deepspeed.launcher.runner
+# Import deepspeed launcher directly (avoid lazy_import issues on some compute nodes)
+from deepspeed.launcher import runner as ds_runner
 
 
 def main():
@@ -20,10 +17,10 @@ def main():
 
     wandb_token = get_wandb_api_key(global_config=global_config)
     if wandb_token is not None:
-        deepspeed.launcher.runner.EXPORT_ENVS.append("WANDB_API_KEY")
+        ds_runner.EXPORT_ENVS.append("WANDB_API_KEY")
         os.environ["WANDB_API_KEY"] = wandb_token
     print(deepspeed_main_args)
-    deepspeed.launcher.runner.main(deepspeed_main_args)
+    ds_runner.main(deepspeed_main_args)
 
 
 if __name__ == "__main__":
