@@ -1139,6 +1139,14 @@ def get_optimizer(model, global_config):
     elif global_config.optimizer_type.lower() == "adam":
         # Use Adam
 
+        # torch_adam: true bypasses the JIT/apex-compiled fused Adam kernel in
+        # favor of plain torch.optim.AdamW -- same math, no custom CUDA/HIP
+        # kernel. Mirrors DeepSpeed engine's own TORCH_ADAM_PARAM handling
+        # (deepspeed.runtime.engine._configure_basic_optimizer), which this
+        # code path bypasses entirely by constructing FusedAdam directly.
+        # Not mup/bnb-aware -- falls through to those branches unaffected.
+        use_torch_adam = global_config.optimizer["params"].pop("torch_adam", False)
+
         if global_config.use_mup:
             try:
                 from mup import MuAdam
@@ -1158,6 +1166,10 @@ def get_optimizer(model, global_config):
                         "Please install bitsandbytes following https://github.com/facebookresearch/bitsandbytes."
                     )
                     raise Exception
+            elif use_torch_adam:
+                from torch.optim import AdamW as Adam
+
+                adam_optimizer = Adam
             else:
                 try:
                     # default to apex as it's slightly faster
