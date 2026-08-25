@@ -529,7 +529,17 @@ def _make_cms_custom_load_fn(dst_module, strict):
             if matched_prefix is None:
                 remapped[key] = value
                 continue
-            suffix = key[len(matched_prefix):]  # e.g. "w1.weight"
+            suffix = key[len(matched_prefix):]  # e.g. "w1.weight" (flat) or
+                                                  # "mlp_base_frozen.w1.weight" /
+                                                  # "levels.0.mlp.w1.weight" (already CMS-shaped)
+            # Source is ALREADY a CMS checkpoint (e.g. reloading a CMS-trained
+            # checkpoint for scoring/resume) -- pass its keys through 1:1
+            # instead of misinterpreting them as flat pretrained keys to
+            # duplicate. Only genuinely flat keys (no mlp_base_frozen./levels.
+            # prefix) go through the retrofit remap path below.
+            if suffix.startswith("mlp_base_frozen.") or suffix.startswith("levels."):
+                remapped[key] = value
+                continue
             cms_source_keys.setdefault(matched_prefix, {})[suffix] = value
             remap_count += 1
 

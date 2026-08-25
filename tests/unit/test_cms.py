@@ -358,6 +358,56 @@ def test_make_cms_custom_load_fn_duplicates_flat_weights_into_all_levels():
             assert torch.equal(level.mlp.state_dict()[name], expected)
 
 
+def test_make_cms_custom_load_fn_passes_through_already_cms_shaped_source():
+    """Reloading an already-CMS-trained checkpoint (e.g. for scoring or
+    resuming) must NOT re-trigger the flat-weights retrofit path -- its
+    mlp_base_frozen.*/levels.*.mlp.* keys should land in the matching
+    destination submodules unchanged, not be misinterpreted as flat keys
+    and duplicated across every level again."""
+    from savanna.checkpointing import _make_cms_custom_load_fn
+
+    hidden_size, ff_dim = 16, 32
+
+    class TinyModelWithCMS(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = _make_cms(
+                [CMSLevelConfig(chunk_size=1, lr=0.0), CMSLevelConfig(chunk_size=5, lr=0.01)],
+                hidden_size,
+                ff_dim,
+            )
+
+    src_model = TinyModelWithCMS()
+    # Diverge each copy's weights so a pass-through can be distinguished from
+    # an (incorrect) re-duplication of e.g. the base copy into every level.
+    with torch.no_grad():
+        for p in src_model.mlp.mlp_base_frozen.parameters():
+            p.add_(1.0)
+        for i, level in enumerate(src_model.mlp.levels):
+            for p in level.mlp.parameters():
+                p.add_(10.0 * (i + 1))
+
+    # src_model.state_dict() already includes the "mlp." prefix from
+    # TinyModelWithCMS's own `self.mlp = ...` attribute -- unlike
+    # test_make_cms_custom_load_fn_duplicates_flat_weights_into_all_levels
+    # above, which builds its source dict from a bare MLP module (no
+    # wrapper), do NOT re-prefix here.
+    src = src_model.state_dict()
+
+    dst = TinyModelWithCMS()
+    custom_load_fn = _make_cms_custom_load_fn(dst, strict=True)
+    custom_load_fn(src, dst)
+
+    for name, expected in src_model.mlp.mlp_base_frozen.state_dict().items():
+        assert torch.equal(dst.mlp.mlp_base_frozen.state_dict()[name], expected)
+    for i, (src_level, dst_level) in enumerate(zip(src_model.mlp.levels, dst.mlp.levels)):
+        for name, expected in src_level.mlp.state_dict().items():
+            assert torch.equal(dst_level.mlp.state_dict()[name], expected), (
+                f"level {i} key {name} did not pass through unchanged -- "
+                f"likely mis-remapped as a flat retrofit key"
+            )
+
+
 def test_make_cms_custom_load_fn_falls_back_to_plain_load_without_cms_modules():
     """When the destination model has no CMS-wrapped modules at all (plain
     FT), custom_load_fn must behave exactly like a normal load_state_dict --
