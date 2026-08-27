@@ -413,6 +413,60 @@ def save_checkpoint(global_config, iteration, model, optimizer, lr_scheduler):
     torch.distributed.barrier()
 
 
+def _remap_norm_scale_weight_keys(src, dst_keys):
+    """Remap ``.weight``<->``.scale`` key-name differences between a base
+    checkpoint and the current model's state dict (e.g. TransformerEngine
+    RMSNorm gains named ``.scale`` in the model but stored as ``.weight`` in
+    an older/base checkpoint, or vice versa).
+
+    Without this, a strict=False load silently drops every mismatched
+    layernorm gain, leaving it at its random/default init value instead of
+    the pretrained one -- confirmed to have happened to all 129 layernorm
+    tensors in the original (unfixed) plain-FT and CMS-FT WoL3 checkpoints,
+    each of which loaded with the untrained RMSNorm init (1.0000, zero
+    variance) instead of the base checkpoint's real trained values.
+
+    Mirrors the working remap already used by evaluation/savanna_adapter.py's
+    ``_load_checkpoint`` (the proven Savanna-native inference/eval path),
+    which this training-time load path lacked.
+
+    Returns a new dict (does not mutate ``src``) and the number of keys
+    remapped.
+    """
+    remapped = dict(src)
+    remap_count = 0
+    for key in list(remapped.keys()):
+        if key in dst_keys:
+            continue
+        alt = key.replace(".scale", ".weight") if ".scale" in key else key.replace(".weight", ".scale")
+        if alt in dst_keys:
+            remapped[alt] = remapped.pop(key)
+            remap_count += 1
+    return remapped, remap_count
+
+
+def _make_default_custom_load_fn(dst_module, strict):
+    """Custom load function for the plain fine-tune case (no LoRA, no CMS
+    retrofit): applies the ``.weight``<->``.scale`` norm remap
+    (``_remap_norm_scale_weight_keys``) before loading, then delegates to a
+    normal ``load_state_dict``. Without this, ``model.load_checkpoint``'s
+    default strict=False load silently drops every mismatched layernorm
+    gain -- see ``_remap_norm_scale_weight_keys``'s docstring.
+    """
+    def custom_load_fn(src, dst):
+        dst_keys = set(dst.state_dict().keys())
+        remapped, remap_count = _remap_norm_scale_weight_keys(src, dst_keys)
+        if remap_count > 0:
+            print_rank_0(f"Checkpoint load: remapped {remap_count} .weight<->.scale keys")
+        missing, unexpected = dst.load_state_dict(remapped, strict=strict)
+        if missing:
+            print_rank_0(f"WARNING: {len(missing)} keys missing after load: {missing[:10]}")
+        if unexpected:
+            print_rank_0(f"WARNING: {len(unexpected)} unexpected keys in checkpoint: {unexpected[:10]}")
+
+    return custom_load_fn
+
+
 def _make_lora_custom_load_fn(dst_module, strict):
     """Create a custom load function that remaps base-model checkpoint keys
     to match the LoRA-wrapped model structure.
@@ -436,6 +490,11 @@ def _make_lora_custom_load_fn(dst_module, strict):
             lora_prefixes.add(name + ".")
 
     def custom_load_fn(src, dst):
+        dst_keys = set(dst.state_dict().keys())
+        src, norm_remap_count = _remap_norm_scale_weight_keys(src, dst_keys)
+        if norm_remap_count > 0:
+            print_rank_0(f"LoRA checkpoint load: remapped {norm_remap_count} .weight<->.scale keys")
+
         if not lora_prefixes:
             dst.load_state_dict(src, strict=strict)
             return
@@ -513,6 +572,11 @@ def _make_cms_custom_load_fn(dst_module, strict):
             cms_prefixes.add(name + ".")
 
     def custom_load_fn(src, dst):
+        dst_keys = set(dst.state_dict().keys())
+        src, norm_remap_count = _remap_norm_scale_weight_keys(src, dst_keys)
+        if norm_remap_count > 0:
+            print_rank_0(f"CMS checkpoint load: remapped {norm_remap_count} .weight<->.scale keys")
+
         if not cms_prefixes:
             dst.load_state_dict(src, strict=strict)
             return
@@ -622,6 +686,18 @@ def load_checkpoint(global_config, model, optimizer, lr_scheduler, inference=Fal
                     "call is not supported -- combine them in a follow-up if ever needed."
                 )
             custom_load_fn = _make_cms_custom_load_fn(
+                model.module, strict=global_config.checkpoint_strict_load
+            )
+
+        # Plain fine-tune (no LoRA, no CMS): still needs the .weight<->.scale
+        # norm remap _make_lora_custom_load_fn/_make_cms_custom_load_fn apply
+        # for their own cases -- without it, a base checkpoint's layernorm
+        # gains (stored as .weight, or .scale, whichever the model doesn't
+        # expect) silently fail to load under strict=False and the model
+        # starts fine-tuning from randomly-initialized norms instead of the
+        # pretrained ones. See _remap_norm_scale_weight_keys's docstring.
+        if custom_load_fn is None and global_config.finetune:
+            custom_load_fn = _make_default_custom_load_fn(
                 model.module, strict=global_config.checkpoint_strict_load
             )
 
